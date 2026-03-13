@@ -1,0 +1,771 @@
+-- DirectX Full TP
+-- services
+local Players = game:GetService("Players")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local lp = Players.LocalPlayer
+
+-- anti double load
+if _G.FemboyLoaded then return end
+_G.FemboyLoaded = true
+
+-- fflags (removed aggressive physics flags that caused resets)
+local fflags = {
+    LargeReplicatorWrite5 = true,
+    LargeReplicatorEnabled9 = true,
+    LargeReplicatorSerializeRead3 = true,
+    LargeReplicatorSerializeWrite4 = true,
+    NextGenReplicatorEnabledWrite4 = true,
+    DisableDPIScale = true,
+    MaxDataPacketPerSend = 2147483647,
+    PhysicsSenderMaxBandwidthBps = 20000,
+    S2PhysicsSenderRate = 15000,
+    GameNetDontSendRedundantNumTimes = 1,
+    StreamJobNOUVolumeLengthCap = 2147483647,
+    StreamJobNOUVolumeCap = 2147483647,
+    WorldStepMax = 30,
+}
+
+local function setfflags()
+    for k, v in pairs(fflags) do
+        pcall(function()
+            setfflag(k, tostring(v))
+        end)
+    end
+end
+
+-- desync respawn
+local function forceRespawn()
+    local char = lp.Character
+    if not char then return end
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid:ChangeState(Enum.HumanoidStateType.Dead)
+    end
+    char:ClearAllChildren()
+    local dummy = Instance.new("Model")
+    dummy.Parent = Workspace
+    lp.Character = dummy
+    task.wait()
+    lp.Character = char
+    dummy:Destroy()
+end
+
+-- speed system — only corrects on change, never writes every frame
+local currentSpeed = 29
+local speedEnforceConn = nil
+local toolWatchConn = nil
+
+local function lockSpeed()
+    local char = lp.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then hum.WalkSpeed = currentSpeed end
+end
+
+local function startSpeedEnforcer()
+    if speedEnforceConn then speedEnforceConn:Disconnect() speedEnforceConn = nil end
+    local char = lp.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    speedEnforceConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+        if hum.WalkSpeed ~= currentSpeed then
+            task.defer(function()
+                if hum and hum.WalkSpeed ~= currentSpeed then
+                    hum.WalkSpeed = currentSpeed
+                end
+            end)
+        end
+    end)
+end
+
+local function watchForTools(char)
+    if toolWatchConn then toolWatchConn:Disconnect() toolWatchConn = nil end
+    toolWatchConn = char.ChildAdded:Connect(function(child)
+        if child:IsA("Tool") or child:IsA("Model") then
+            task.wait(0.1)
+            lockSpeed()
+        end
+    end)
+end
+
+local function applySpeed(spd)
+    local char = lp.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then hum.WalkSpeed = spd end
+end
+
+local function onCharAdded(char)
+    task.wait(0.5)
+    local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+    if hum then
+        hum.WalkSpeed = currentSpeed
+        startSpeedEnforcer()
+        watchForTools(char)
+    end
+end
+
+lp.CharacterAdded:Connect(onCharAdded)
+if lp.Character then
+    task.spawn(function() onCharAdded(lp.Character) end)
+end
+
+-- waypoint system
+local waypointPos = nil
+local waypointMarker = nil
+local waypointBeamAnchor = nil
+local waypointBeam = nil
+local walkingToWaypoint = false
+local waypointConn = nil
+
+local function clearWaypoint()
+    if waypointMarker then waypointMarker:Destroy() waypointMarker = nil end
+    if waypointBeam then waypointBeam:Destroy() waypointBeam = nil end
+    if waypointBeamAnchor then waypointBeamAnchor:Destroy() waypointBeamAnchor = nil end
+    waypointPos = nil
+end
+
+local function stopWaypoint()
+    walkingToWaypoint = false
+    if waypointConn then waypointConn:Disconnect() waypointConn = nil end
+    if walkBtn then walkBtn.Text = "▶  WALK TO WAYPOINT" end
+    if stat then stat.Text = "◦ Reached Waypoint" end
+end
+
+local function walkToWaypoint()
+    if not waypointPos then return end
+    if walkingToWaypoint then return end
+
+    walkingToWaypoint = true
+    if waypointConn then waypointConn:Disconnect() waypointConn = nil end
+
+    -- use stepped instead of heartbeat to avoid fighting server physics
+    waypointConn = RunService.Stepped:Connect(function()
+        if not walkingToWaypoint then return end
+        local c = lp.Character
+        if not c then stopWaypoint() return end
+        local h = c:FindFirstChildOfClass("Humanoid")
+        local r = c:FindFirstChild("HumanoidRootPart")
+        if not h or not r then stopWaypoint() return end
+
+        local dist = (r.Position - waypointPos).Magnitude
+        if dist <= 4 then
+            stopWaypoint()
+            return
+        end
+
+        h:MoveTo(waypointPos)
+    end)
+end
+
+local function placeWaypoint(pos)
+    clearWaypoint()
+    waypointPos = pos
+
+    waypointMarker = Instance.new("Part")
+    waypointMarker.Anchored = true
+    waypointMarker.CanCollide = false
+    waypointMarker.Size = Vector3.new(2, 0.15, 2)
+    waypointMarker.CFrame = CFrame.new(pos)
+    waypointMarker.BrickColor = BrickColor.new("Bright violet")
+    waypointMarker.Material = Enum.Material.Neon
+    waypointMarker.Parent = Workspace
+
+    waypointBeamAnchor = Instance.new("Part")
+    waypointBeamAnchor.Anchored = true
+    waypointBeamAnchor.CanCollide = false
+    waypointBeamAnchor.Transparency = 1
+    waypointBeamAnchor.Size = Vector3.new(1, 1, 1)
+    waypointBeamAnchor.CFrame = CFrame.new(pos)
+    waypointBeamAnchor.Parent = Workspace
+
+    local attBottom = Instance.new("Attachment", waypointBeamAnchor)
+    attBottom.Position = Vector3.new(0, 0, 0)
+
+    local attTop = Instance.new("Attachment", waypointBeamAnchor)
+    attTop.Position = Vector3.new(0, 18, 0)
+
+    waypointBeam = Instance.new("Beam")
+    waypointBeam.Attachment0 = attBottom
+    waypointBeam.Attachment1 = attTop
+    waypointBeam.Width0 = 0.6
+    waypointBeam.Width1 = 0.05
+    waypointBeam.FaceCamera = false
+    waypointBeam.LightEmission = 1
+    waypointBeam.LightInfluence = 0
+    waypointBeam.Segments = 1
+    waypointBeam.CurveSize0 = 0
+    waypointBeam.CurveSize1 = 0
+    waypointBeam.Color = ColorSequence.new{
+        ColorSequenceKeypoint.new(0,   Color3.fromRGB(180, 60, 255)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(220, 130, 255)),
+        ColorSequenceKeypoint.new(1,   Color3.fromRGB(255, 220, 255))
+    }
+    waypointBeam.Transparency = NumberSequence.new{
+        NumberSequenceKeypoint.new(0,   0.0),
+        NumberSequenceKeypoint.new(0.7, 0.3),
+        NumberSequenceKeypoint.new(1,   1.0)
+    }
+    waypointBeam.Parent = Workspace
+end
+
+-- main ui
+local sg = Instance.new("ScreenGui")
+sg.Parent = lp.PlayerGui
+sg.ResetOnSpawn = false
+
+local particleCanvas = Instance.new("Frame", sg)
+particleCanvas.Size = UDim2.fromOffset(300, 460)
+particleCanvas.Position = UDim2.fromScale(0.5, 0.5)
+particleCanvas.AnchorPoint = Vector2.new(0.5, 0.5)
+particleCanvas.BackgroundTransparency = 1
+particleCanvas.ZIndex = 0
+particleCanvas.ClipsDescendants = true
+
+local main = Instance.new("Frame", sg)
+main.Size = UDim2.fromOffset(280, 440)
+main.Position = UDim2.fromScale(0.5, 0.5)
+main.AnchorPoint = Vector2.new(0.5, 0.5)
+main.BackgroundColor3 = Color3.fromRGB(6, 8, 22)
+main.BackgroundTransparency = 0.18
+main.Active = true
+main.Draggable = true
+main.ZIndex = 1
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
+
+main:GetPropertyChangedSignal("Position"):Connect(function()
+    particleCanvas.Position = main.Position
+end)
+
+local outerStroke = Instance.new("UIStroke", main)
+outerStroke.Color = Color3.fromRGB(110, 60, 255)
+outerStroke.Thickness = 1.6
+outerStroke.Transparency = 0.2
+
+local grad = Instance.new("UIGradient", main)
+grad.Color = ColorSequence.new{
+    ColorSequenceKeypoint.new(0,    Color3.fromRGB(10, 8, 35)),
+    ColorSequenceKeypoint.new(0.45, Color3.fromRGB(7, 10, 28)),
+    ColorSequenceKeypoint.new(1,    Color3.fromRGB(14, 6, 30))
+}
+grad.Rotation = 125
+
+local titleFrame = Instance.new("Frame", main)
+titleFrame.Size = UDim2.new(1, 0, 0, 80)
+titleFrame.Position = UDim2.fromOffset(0, 10)
+titleFrame.BackgroundTransparency = 1
+titleFrame.ZIndex = 3
+
+local titleGlow = Instance.new("Frame", titleFrame)
+titleGlow.Size = UDim2.new(0.85, 0, 0, 48)
+titleGlow.Position = UDim2.fromScale(0.5, 0.5)
+titleGlow.AnchorPoint = Vector2.new(0.5, 0.5)
+titleGlow.BackgroundColor3 = Color3.fromRGB(100, 40, 255)
+titleGlow.BackgroundTransparency = 0.82
+titleGlow.BorderSizePixel = 0
+titleGlow.ZIndex = 3
+Instance.new("UICorner", titleGlow).CornerRadius = UDim.new(0, 10)
+
+local titleTop = Instance.new("TextLabel", titleFrame)
+titleTop.Size = UDim2.new(1, -20, 0, 32)
+titleTop.Position = UDim2.fromOffset(10, 10)
+titleTop.BackgroundTransparency = 1
+titleTop.Text = "DIRECTX"
+titleTop.Font = Enum.Font.GothamBlack
+titleTop.TextSize = 34
+titleTop.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleTop.TextXAlignment = Enum.TextXAlignment.Center
+titleTop.ZIndex = 4
+
+local topStroke = Instance.new("UIStroke", titleTop)
+topStroke.Color = Color3.fromRGB(130, 60, 255)
+topStroke.Thickness = 2.2
+topStroke.Transparency = 0.0
+
+local titleBot = Instance.new("TextLabel", titleFrame)
+titleBot.Size = UDim2.new(1, -20, 0, 22)
+titleBot.Position = UDim2.fromOffset(10, 46)
+titleBot.BackgroundTransparency = 1
+titleBot.Text = "◈  FULL TP  ◈"
+titleBot.Font = Enum.Font.GothamMedium
+titleBot.TextSize = 13
+titleBot.TextColor3 = Color3.fromRGB(160, 100, 255)
+titleBot.TextXAlignment = Enum.TextXAlignment.Center
+titleBot.ZIndex = 4
+
+local divider = Instance.new("Frame", main)
+divider.Size = UDim2.new(0.88, 0, 0, 1)
+divider.Position = UDim2.new(0.06, 0, 0, 95)
+divider.BackgroundColor3 = Color3.fromRGB(110, 60, 255)
+divider.BackgroundTransparency = 0.5
+divider.BorderSizePixel = 0
+divider.ZIndex = 3
+
+local divGrad = Instance.new("UIGradient", divider)
+divGrad.Color = ColorSequence.new{
+    ColorSequenceKeypoint.new(0,   Color3.fromRGB(0,0,0)),
+    ColorSequenceKeypoint.new(0.2, Color3.fromRGB(110,60,255)),
+    ColorSequenceKeypoint.new(0.8, Color3.fromRGB(110,60,255)),
+    ColorSequenceKeypoint.new(1,   Color3.fromRGB(0,0,0))
+}
+
+local stat = Instance.new("TextLabel", main)
+stat.Size = UDim2.new(1, -30, 0, 20)
+stat.Position = UDim2.fromOffset(15, 102)
+stat.BackgroundTransparency = 1
+stat.Text = "◦ Status: Ready"
+stat.Font = Enum.Font.GothamMedium
+stat.TextSize = 12
+stat.TextColor3 = Color3.fromRGB(150, 110, 255)
+stat.TextXAlignment = Enum.TextXAlignment.Center
+stat.ZIndex = 3
+
+local function btn(txt, y)
+    local b = Instance.new("TextButton", main)
+    b.Size = UDim2.new(1, -44, 0, 42)
+    b.Position = UDim2.fromOffset(22, y)
+    b.Text = txt
+    b.Font = Enum.Font.GothamSemibold
+    b.TextSize = 13
+    b.TextColor3 = Color3.fromRGB(210, 190, 255)
+    b.BackgroundColor3 = Color3.fromRGB(14, 10, 38)
+    b.BackgroundTransparency = 0.15
+    b.AutoButtonColor = false
+    b.ZIndex = 3
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+
+    local s = Instance.new("UIStroke", b)
+    s.Color = Color3.fromRGB(100, 60, 220)
+    s.Thickness = 1.0
+    s.Transparency = 0.45
+
+    local shine = Instance.new("Frame", b)
+    shine.Size = UDim2.new(1, 0, 0.5, 0)
+    shine.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    shine.BackgroundTransparency = 0.97
+    shine.BorderSizePixel = 0
+    shine.ZIndex = 4
+    Instance.new("UICorner", shine).CornerRadius = UDim.new(0, 8)
+
+    b.MouseEnter:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(30,18,70), BackgroundTransparency = 0.05}):Play()
+        TweenService:Create(s, TweenInfo.new(0.2), {Color = Color3.fromRGB(160,80,255), Transparency = 0.1}):Play()
+    end)
+    b.MouseLeave:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(14,10,38), BackgroundTransparency = 0.15}):Play()
+        TweenService:Create(s, TweenInfo.new(0.2), {Color = Color3.fromRGB(100,60,220), Transparency = 0.45}):Play()
+    end)
+    b.MouseButton1Down:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.1), {BackgroundColor3 = Color3.fromRGB(60,20,120)}):Play()
+    end)
+    b.MouseButton1Up:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.1), {BackgroundColor3 = Color3.fromRGB(30,18,70)}):Play()
+    end)
+
+    return b
+end
+
+local setpos    = btn("⊕  SET POSITION",    130)
+local desync    = btn("⚡  ENABLE DESYNC",   182)
+local unwalk    = btn("◌  UNWALK ANIM",      234)
+local setwayBtn = btn("◎  SET WAYPOINT",     286)
+local walkBtn   = btn("▶  WALK TO WAYPOINT", 338)
+
+local speedRow = Instance.new("Frame", main)
+speedRow.Size = UDim2.new(1, -44, 0, 36)
+speedRow.Position = UDim2.fromOffset(22, 390)
+speedRow.BackgroundColor3 = Color3.fromRGB(14, 10, 38)
+speedRow.BackgroundTransparency = 0.15
+speedRow.BorderSizePixel = 0
+speedRow.ZIndex = 3
+Instance.new("UICorner", speedRow).CornerRadius = UDim.new(0, 8)
+
+local speedStroke = Instance.new("UIStroke", speedRow)
+speedStroke.Color = Color3.fromRGB(100, 60, 220)
+speedStroke.Thickness = 1.0
+speedStroke.Transparency = 0.45
+
+local minusBtn = Instance.new("TextButton", speedRow)
+minusBtn.Size = UDim2.fromOffset(32, 36)
+minusBtn.Position = UDim2.fromOffset(0, 0)
+minusBtn.Text = "−"
+minusBtn.Font = Enum.Font.GothamBlack
+minusBtn.TextSize = 20
+minusBtn.TextColor3 = Color3.fromRGB(160, 100, 255)
+minusBtn.BackgroundTransparency = 1
+minusBtn.AutoButtonColor = false
+minusBtn.ZIndex = 4
+
+local speedLabel = Instance.new("TextLabel", speedRow)
+speedLabel.Size = UDim2.new(1, -64, 1, 0)
+speedLabel.Position = UDim2.fromOffset(32, 0)
+speedLabel.BackgroundTransparency = 1
+speedLabel.Text = "SPD  " .. currentSpeed
+speedLabel.Font = Enum.Font.GothamSemibold
+speedLabel.TextSize = 13
+speedLabel.TextColor3 = Color3.fromRGB(210, 190, 255)
+speedLabel.TextXAlignment = Enum.TextXAlignment.Center
+speedLabel.ZIndex = 4
+
+local plusBtn = Instance.new("TextButton", speedRow)
+plusBtn.Size = UDim2.fromOffset(32, 36)
+plusBtn.Position = UDim2.new(1, -32, 0, 0)
+plusBtn.Text = "+"
+plusBtn.Font = Enum.Font.GothamBlack
+plusBtn.TextSize = 20
+plusBtn.TextColor3 = Color3.fromRGB(160, 100, 255)
+plusBtn.BackgroundTransparency = 1
+plusBtn.AutoButtonColor = false
+plusBtn.ZIndex = 4
+
+local function updateSpeed(delta)
+    currentSpeed = math.clamp(currentSpeed + delta, 1, 500)
+    speedLabel.Text = "SPD  " .. currentSpeed
+    applySpeed(currentSpeed)
+    stat.Text = "◦ Speed → " .. currentSpeed
+end
+
+minusBtn.MouseButton1Click:Connect(function() updateSpeed(-1) end)
+plusBtn.MouseButton1Click:Connect(function()  updateSpeed( 1) end)
+
+local function holdRepeat(button, delta)
+    local holding = false
+    button.MouseButton1Down:Connect(function()
+        holding = true
+        task.spawn(function()
+            task.wait(0.4)
+            while holding do
+                updateSpeed(delta)
+                task.wait(0.08)
+            end
+        end)
+    end)
+    button.MouseButton1Up:Connect(function()  holding = false end)
+    button.MouseLeave:Connect(function()      holding = false end)
+end
+
+holdRepeat(minusBtn, -1)
+holdRepeat(plusBtn,   1)
+
+-- particles
+local particles = {}
+local particleCount = 18
+
+local function spawnParticle()
+    local p = Instance.new("Frame", particleCanvas)
+    local size = math.random(2, 5)
+    p.Size = UDim2.fromOffset(size, size)
+    p.BackgroundColor3 = (math.random() > 0.5)
+        and Color3.fromRGB(math.random(80,160), math.random(40,80), 255)
+        or  Color3.fromRGB(40, math.random(180,255), math.random(200,255))
+    p.BackgroundTransparency = math.random(30, 60) / 100
+    p.BorderSizePixel = 0
+    p.ZIndex = 0
+    Instance.new("UICorner", p).CornerRadius = UDim.new(1, 0)
+
+    local px = math.random(0, 300)
+    local py = math.random(0, 460)
+    p.Position = UDim2.fromOffset(px, py)
+
+    local vx = (math.random() - 0.5) * 1.2
+    local vy = (math.random() - 0.5) * 1.2
+    local life = math.random(180, 400)
+
+    table.insert(particles, { frame = p, px = px, py = py, vx = vx, vy = vy, life = life, age = 0 })
+end
+
+for i = 1, particleCount do spawnParticle() end
+
+RunService.Heartbeat:Connect(function()
+    for i = #particles, 1, -1 do
+        local pt = particles[i]
+        pt.age = pt.age + 1
+        pt.vy = pt.vy - 0.012
+        pt.px = pt.px + pt.vx
+        pt.py = pt.py + pt.vy
+
+        if pt.px < 0 or pt.px > 296 then pt.vx = -pt.vx pt.px = math.clamp(pt.px, 0, 296) end
+        if pt.py > 460 then pt.vy = -math.abs(pt.vy) * 0.85 pt.py = 460 end
+        if pt.py < 0 then pt.vy = math.abs(pt.vy) pt.py = 0 end
+
+        local alpha = 1 - (pt.age / pt.life)
+        pt.frame.BackgroundTransparency = 1 - (alpha * 0.65)
+        pt.frame.Position = UDim2.fromOffset(pt.px, pt.py)
+
+        if pt.age >= pt.life then
+            pt.frame:Destroy()
+            table.remove(particles, i)
+            spawnParticle()
+        end
+    end
+end)
+
+task.spawn(function()
+    while true do
+        TweenService:Create(titleGlow, TweenInfo.new(1.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {BackgroundTransparency = 0.72}):Play()
+        task.wait(1.6)
+        TweenService:Create(titleGlow, TweenInfo.new(1.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {BackgroundTransparency = 0.88}):Play()
+        task.wait(1.6)
+    end
+end)
+
+-- unwalk toggle
+local conn
+local active = false
+
+unwalk.MouseButton1Click:Connect(function()
+    local char = lp.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    local anim = hum:FindFirstChildWhichIsA("Animator")
+    if not anim then return end
+
+    if active then
+        if conn then conn:Disconnect() conn = nil end
+        stat.Text = "◦ Animations Restored"
+        unwalk.Text = "◌  UNWALK ANIM"
+        active = false
+    else
+        if conn then conn:Disconnect() conn = nil end
+        conn = RunService.Heartbeat:Connect(function()
+            for _, track in pairs(anim:GetPlayingAnimationTracks()) do
+                track:Stop()
+                track:AdjustSpeed(0)
+            end
+        end)
+        stat.Text = "◦ Animations Stopped"
+        unwalk.Text = "◌  RESTORE ANIM"
+        active = true
+    end
+end)
+
+-- target positions
+local targets = {
+    Vector3.new(-481.88, -3.79, 138.02),
+    Vector3.new(-481.75, -3.79, 89.18),
+    Vector3.new(-481.82, -3.79, 30.95),
+    Vector3.new(-481.75, -3.79, -17.79),
+    Vector3.new(-481.80, -3.79, -76.06),
+    Vector3.new(-481.72, -3.79, -124.70),
+    Vector3.new(-337.45, -3.85, -124.72),
+    Vector3.new(-337.37, -3.85, -76.07),
+    Vector3.new(-337.46, -3.79, -17.72),
+    Vector3.new(-337.41, -3.79, 30.92),
+    Vector3.new(-337.32, -3.79, 89.02),
+    Vector3.new(-337.27, -3.79, 137.90),
+    Vector3.new(-337.45, -3.79, 196.29),
+    Vector3.new(-337.37, -3.79, 244.91),
+    Vector3.new(-481.72, -3.79, 196.21),
+    Vector3.new(-481.76, -3.79, 244.92)
+}
+
+local bases = {
+    Base1 = {
+        Vector3.new(-335.65, -5.40, -10.99),
+        Vector3.new(-336.05, -5.34, 18.08)
+    },
+    Base2 = {
+        Vector3.new(-335.41, -5.40, 102.42),
+        Vector3.new(-334.89, -5.40, 125.81)
+    }
+}
+local currentBase = nil
+
+local function isOnBase(pos)
+    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    return root and (root.Position - pos).Magnitude <= 5
+end
+
+task.spawn(function()
+    while task.wait(0.4) do
+        currentBase = nil
+        for name, spots in pairs(bases) do
+            for _, spot in ipairs(spots) do
+                if isOnBase(spot) then
+                    currentBase = name
+                    stat.Text = "◦ " .. name .. " Locked"
+                    break
+                end
+            end
+            if currentBase then break end
+        end
+        if not currentBase then
+            if stat.Text:find("Locked") then
+                stat.Text = "◦ Status: Ready"
+            end
+        end
+    end
+end)
+
+local posA, posB
+local beamA, beamB
+local partA, partB
+
+local function makeBeam(targetPos, slot)
+    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    local anchor = Instance.new("Part")
+    anchor.Anchored = true
+    anchor.CanCollide = false
+    anchor.Transparency = 1
+    anchor.CFrame = CFrame.new(targetPos)
+    anchor.Parent = Workspace
+
+    local att0 = Instance.new("Attachment", anchor)
+    local att1 = Instance.new("Attachment", root)
+
+    local b = Instance.new("Beam")
+    b.Attachment0 = att0
+    b.Attachment1 = att1
+    b.Width0 = 0.55
+    b.Width1 = 0.55
+    b.FaceCamera = true
+    b.LightEmission = 0.95
+    b.Color = ColorSequence.new{
+        ColorSequenceKeypoint.new(0,   Color3.fromRGB(110, 60, 255)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(40, 200, 255)),
+        ColorSequenceKeypoint.new(1,   Color3.fromRGB(110, 60, 255))
+    }
+    b.Transparency = NumberSequence.new{
+        NumberSequenceKeypoint.new(0, 0.35),
+        NumberSequenceKeypoint.new(0.5, 0.1),
+        NumberSequenceKeypoint.new(1, 0.35)
+    }
+    b.Parent = Workspace
+
+    if slot == 1 then
+        if beamA then beamA:Destroy() end
+        if partA then partA:Destroy() end
+        beamA, partA = b, anchor
+    else
+        if beamB then beamB:Destroy() end
+        if partB then partB:Destroy() end
+        beamB, partB = b, anchor
+    end
+end
+
+local lineBeam = nil
+local lineAnchor = nil
+
+setpos.MouseButton1Click:Connect(function()
+    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    posA = root.CFrame
+    makeBeam(posA.Position, 1)
+
+    if lineBeam then lineBeam:Destroy() lineBeam = nil end
+    if lineAnchor then lineAnchor:Destroy() lineAnchor = nil end
+
+    lineAnchor = Instance.new("Part")
+    lineAnchor.Anchored = true
+    lineAnchor.CanCollide = false
+    lineAnchor.Transparency = 1
+    lineAnchor.Size = Vector3.new(1, 1, 1)
+    lineAnchor.CFrame = posA
+    lineAnchor.Parent = Workspace
+
+    local attA = Instance.new("Attachment", lineAnchor)
+    local attB = Instance.new("Attachment", root)
+
+    lineBeam = Instance.new("Beam")
+    lineBeam.Attachment0 = attA
+    lineBeam.Attachment1 = attB
+    lineBeam.Width0 = 0.12
+    lineBeam.Width1 = 0.12
+    lineBeam.FaceCamera = true
+    lineBeam.LightEmission = 1
+    lineBeam.Segments = 1
+    lineBeam.CurveSize0 = 0
+    lineBeam.CurveSize1 = 0
+    lineBeam.Color = ColorSequence.new{
+        ColorSequenceKeypoint.new(0,   Color3.fromRGB(255, 80, 80)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 200, 60)),
+        ColorSequenceKeypoint.new(1,   Color3.fromRGB(255, 80, 80))
+    }
+    lineBeam.Transparency = NumberSequence.new{
+        NumberSequenceKeypoint.new(0,   0.2),
+        NumberSequenceKeypoint.new(0.5, 0.0),
+        NumberSequenceKeypoint.new(1,   0.2)
+    }
+    lineBeam.Parent = Workspace
+    stat.Text = "◦ Return Position Set"
+end)
+
+desync.MouseButton1Click:Connect(function()
+    setfflags()
+    forceRespawn()
+    stat.Text = "◦ Desync Enabled"
+end)
+
+setwayBtn.MouseButton1Click:Connect(function()
+    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    placeWaypoint(root.Position)
+    stat.Text = "◦ Waypoint Set"
+end)
+
+walkBtn.MouseButton1Click:Connect(function()
+    if not waypointPos then
+        stat.Text = "◦ No Waypoint Set!"
+        return
+    end
+    if walkingToWaypoint then
+        stopWaypoint()
+        walkBtn.Text = "▶  WALK TO WAYPOINT"
+        stat.Text = "◦ Walk Stopped"
+    else
+        walkToWaypoint()
+        walkBtn.Text = "■  STOP WALKING"
+        stat.Text = "◦ Walking to Waypoint..."
+    end
+end)
+
+task.spawn(function()
+    while task.wait(1) do
+        local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        if not root then continue end
+
+        local best, bestDist = nil, math.huge
+        for _, p in ipairs(targets) do
+            if currentBase == "Base1" and p.Z > 60 then continue end
+            if currentBase == "Base2" and p.Z < 60 then continue end
+
+            local dist = (root.Position - p).Magnitude
+            if dist < bestDist then
+                bestDist = dist
+                best = p
+            end
+        end
+
+        if best then
+            posB = CFrame.new(best)
+            makeBeam(best, 2)
+        end
+    end
+end)
+
+-- steal tp
+ProximityPromptService.PromptButtonHoldEnded:Connect(function(prompt, sender)
+    if sender ~= lp then return end
+    if prompt.Name ~= "Steal" and prompt.ActionText ~= "Steal" then return end
+
+    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    if posA then root.CFrame = posA end
+    if posB then task.wait(0.05) root.CFrame = posB end
+
+    stat.Text = "◦ Steal Executed — Auto Walking..."
+
+    if waypointPos then
+        walkBtn.Text = "■  STOP WALKING"
+        task.wait(0.1)
+        walkToWaypoint()
+    end
+end)
